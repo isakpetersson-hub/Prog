@@ -1,0 +1,517 @@
+import BFS
+import styrServer
+import robot
+import time
+import sensorServer
+
+debug_counter= 0
+class AI:
+    def __init__(self, robot, goods_list = []):
+        self.robot = robot
+        self.goods_list = goods_list
+        self.graph = BFS.build_arena()
+        self.index = 0  # for tracking which objective on the overall list
+        self.pd_bool = False
+        self.running = True
+        self.debug_mode = False #set to true when running digital only. Disables calls to hardware only functions and enables additional prints/input functions
+        self.debug_mode_crossroads = 0
+        self.commandlist = []
+        itinerary = []
+        self.r_speed = 0
+        self.l_speed = 0
+        self.crossroads_found = False
+        self.pu_done = False
+        self.corr_once = True
+        self.hinder_found = False
+
+    def set_goals(self, goals):
+        self.goods_list = goals
+
+
+    # Return whatever you want to output to the console
+    def log(self):
+        bitmap_fram, bitmap_bak = self.robot.get_bitmap()
+        bitmap_fram = [int(bit) for bit in f"{bitmap_fram:016b}"]
+        bitmap_bak = [int(bit) for bit in f"{bitmap_bak:016b}"]
+        #return [self.robot.path_index, self.commandlist, self.r_speed, self.l_speed, self.robot.get_line_sensor(), bitmap_fram, bitmap_bak]
+        return [bitmap_fram, bitmap_bak, self.r_speed, self.l_speed]
+    def travel(self, debug_mode=False):
+
+        # first we make a goods list of every good
+
+        # tracks which good we should pick up
+        current_target_good = 0
+
+        path = self.make_route(current_target_good)
+        self.commandlist = self.generate_commands(path)
+
+        self.pd_bool = True
+        hinder_found = False
+        # main loop for driving
+
+        self.robot.previous_node = 0
+        self.robot.current_node = 0
+        self.debug_mode = debug_mode
+        #self.turn180()
+        #time.sleep(10)
+        #self.lunge()
+        #time.sleep(10)
+        #self.turnRight()
+        #time.sleep(10)
+        #self.lunge()
+        #time.sleep(10)
+        #self.turnLeft()
+        #self.lunge()
+        #time.sleep(20)
+        #self.lunge()
+        while (True):
+            start = time.perf_counter()
+            if self.robot.kill_switch.is_set():
+                #self.pd_bool = False
+                print("AAAAAAAAAAAAAAAAAAAAAAA")
+                self.pd_bool = False
+                self.stop()
+                return
+            if current_target_good > len(self.goods_list):
+                self.dropoff()
+            # crossroads_found använder sensorer för att hitta korsningar/pickuppoints
+            self.crossroads()
+            self.hinder()
+            if not self.crossroads_found and not self.hinder_found and self.pd_bool:
+                self.pdon()
+                continue
+            if self.crossroads_found:
+                self.crossroads_found=False
+                # crossroads() använder sensorer för att hitta korsningar/pickuppoints
+                self.pd_bool = False #stänger av automatisk justering
+                self.stop()
+                time.sleep(1)
+                if hinder_found:
+                        pass
+                #self.crossroads()
+                if self.robot.path_index == len(self.commandlist):  # om vi är i en korsning som vi ska hämta något i
+                    if current_target_good == len(self.goods_list) - 1:
+                        #Om vi nått slutet av resan så stänger vi av.
+                        self.dropoff()
+                        break
+                    self.stop()
+                    self.pickup()  # slår på pickup-läge. När vi lämnar den funktionen så antas vi vara färdiga med pickuppen
+                    current_target_good += 1
+
+                    self.robot.previous_node = path[len(path) - 2]
+                    self.robot.current_node = path[len(path) - 1]
+
+                    self.robot.path_index = 0
+                    temppath = self.make_route(current_target_good)
+                    path = temppath
+                    self.commandlist = self.generate_commands(path)
+
+                    self.commandlist.insert(0, self.get_turn(self.robot.previous_node, self.robot.current_node, path[1]))
+                    if self.debug_mode: print("normal new commandlist: ", self.commandlist)
+
+                    print("turn:" , self.commandlist[self.robot.path_index])
+                    match (self.commandlist[self.robot.path_index]):
+                        case "RIGHT":
+                            self.turnRight() # svänger 90 grader höger
+                        case "LEFT":
+                            self.turnLeft()  # svänger 90 grader höger
+                        case "BACK":
+                            self.turn180()
+                            #self.lunge()
+                    self.lunge()
+                    self.robot.path_index += 1
+                    self.robot.update_position(path[self.robot.path_index])
+                    #self.crossroads()
+                else:
+                    v1, v2 = self.robot.get_line_sensor()
+                    print(f"V1: {v1} V2: {v2}")
+                    diff = v2 - v1
+                    if (self.corr_once):
+                        self.corr_once = False
+                        if diff <= 0:
+                      	     self.turnLeftSlightly(abs(diff) * 0.6)
+                        elif diff >= 0:
+                             self.turnRightSlightly(abs(diff) * 0.6)
+                    print("turn:" , self.commandlist[self.robot.path_index])
+                    match (self.commandlist[self.robot.path_index]):
+                        case "RIGHT":
+                            self.turnRight() # svänger 90 grader höger
+                            self.lunge()
+                        case "LEFT":
+                            self.turnLeft()  # svänger 90 grader höger
+                            self.lunge()
+                        case "BACK":
+                            self.turn180()
+
+                    #self.lunge()
+                    #
+                    self.robot.path_index += 1
+                    self.robot.update_position(path[self.robot.path_index])
+                self.pd_bool = True
+
+            else:
+                self.pd_bool = True
+            #self.crossroads()
+            if self.hinder_found: # hinder() kollar om vi har ett hinder framför oss, nära!
+                self.hinder_found = False
+                if self.debug_mode: print("Hinder blocked edge: ", self.robot.current_node,"/", path[self.robot.path_index+1])
+                self.graph.block_edge(self.robot.current_node, path[self.robot.path_index+1] )
+                next_tmp = path[self.robot.path_index + 1]
+                #current_tmp = self.robot.current_node
+
+                path=self.make_route(current_target_good)
+
+                self.robot.current_node = next_tmp
+                path.insert(0, self.robot.current_node)
+
+                self.commandlist=self.generate_commands(path)
+                if self.debug_mode: print("Hinder commandlist: ", self.commandlist)
+
+
+                self.robot.path_index = 0
+                self.turn180()
+                self.pd_bool = True
+            print(f"Tog {time.perf_counter() - start:.6f} s")
+        return
+
+    """        
+    def make_itinerary(self, target_good=0):
+        #makes a full travel itinerary of all goods.
+        startNode=self.robot.get_current_node()
+
+
+
+
+        for i in range(target_good, len(self.goods_list)):
+            #TODO osäker om denna funkar, appendar vi inte hela listan som ett objekt i listan
+            temp_route = self.make_route(i, self.robot.get_current_node())
+            self.robot.path.append(temp_route)
+            self.robot.path.append("PICKUP")
+
+
+
+        print("Itinerary")
+        for i in self.robot.path:
+            print(i)
+        print("Itinerary")
+        return
+"""
+
+    def make_route(self, target_good=0):
+        print("Target good:", target_good, "/", self.goods_list)
+        if target_good == -1:
+            goal = 0 #
+        else:
+            goal = self.goods_list[target_good]
+
+        path = self.graph.shortest_path(self.robot.get_current_node(), goal)
+
+        return path
+
+    # TODO funktionerna under behöver implementeras
+    def crossroads(self):
+        if self.debug_mode:
+            self.debug_mode_crossroads +=1
+            if self.debug_mode_crossroads >= 5:
+                self.debug_mode_crossroads=0
+                return True
+            return False
+        l1, l2 = self.robot.get_bitmap()
+        if self.robot.current_node==0 or self.robot.current_node==2:
+            crossroad_check = bin(int(l1)).count("1")
+        else:
+            crossroad_check = bin(int(l1)).count("1")
+        if crossroad_check >= 4:
+            print("Crossroad found")
+            self.crossroads_found = True
+        return
+        # TODO function that should check the line sensors to see if we ran into a crossroads/pickuppoint.
+        # suggest either via a flag elsewhere, or by the function itself reading the sensor data
+        # if so return true
+        # else false
+        #print("Linesensor pattern front: ", l1 )
+        #print("Int linesensor pattern: ", int(l1))
+        #print("--------------------------")
+        #return bin(int(l1)).count("1") >= 9
+        #return False
+
+    def crossroads_debug(self):
+        if self.debug_counter == 1000:
+            debug_counter=0
+            return True
+        self.debug_counter+=1
+        return False
+
+
+    def pdon(self):
+        # kör framåt och försöker hålla sig på linjen
+        if self.robot.current_node==0 or self.robot.current_node==2:
+            if self.debug_mode: return
+            ls, rs = self.pd_regulation(430, 400, 200) #511 400, 200
+        else:
+            if self.debug_mode: return
+            ls, rs = self.pd_regulation(375, 200, 400, 1)
+
+        l_high = (ls >> 8) & 0xFF
+        l_low = ls & 0xFF
+        r_high = (rs >> 8) & 0xFF
+        r_low = rs & 0xFF
+       # print("pdon")
+       # print(f"Regulated L_speed: {ls} Regulated R_speed: {rs}")
+        styrServer.send(bytearray([6, 0x01, l_high, l_low, 0x01, r_high, r_low]))
+        return
+
+
+
+    def pdoff(self):
+        self.stop()
+        return
+
+    def stop(self):
+        if self.debug_mode:
+            return
+        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        # stannar också botten?
+        return
+
+
+    def hinder(self):        #distance = self.robot.get_distance_sensor()
+        #if distance < 1: # hur nära vi vill komma hindret innan vi vänder
+            #print("Hinder upptäckt")
+            #return True
+        #return False
+
+        if self.debug_mode: return False
+        distance = self.robot.get_distance_sensor()
+        if distance < 20: # hur nära vi vill komma hindret innan vi vänder
+            print("Hinder upptäckt")
+            self.hinder_found = True
+        else:
+            self.hinder_found = False
+
+        # if self.robot.previous_node == 8 :
+        #     print("Hinder found")
+        #    return True
+        # upptäcker om vi åkt på ett hinder
+        #print("Inget hinder")
+        #if(robot.get_line_sensor(self) < 20):
+        #    return True
+        #else:
+        #    return False
+
+    def pickup(self):
+        print("Picking up")
+        # genomför en pickup, antingen autonom eller manuell
+        # nog smart att hålla fast oss i denna funktion tills pickupen är färdig
+        #self.turnLeft()
+        #self.turnRight()
+        #time.sleep(2)
+        while (not self.pu_done):
+             time.sleep(1)
+        self.pu_done = False
+        return
+
+    def turnRight(self):
+        if self.debug_mode:
+            print("Turning right")
+            return
+        styrServer.send(bytearray([6, 0x00, 0x05, 0x14, 0x01, 0x05, 0x14]))
+        time.sleep(1.4)
+        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        # sväng 90 grader höger
+
+        return
+
+    def turnLeft(self):
+        if self.debug_mode:
+            print("Turning left")
+            return
+        styrServer.send(bytearray([6, 0x01, 0x05, 0x14, 0x00, 0x05, 0x14]))
+        time.sleep(1.4)
+        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        # sväng 90 grader vänster
+        return
+    def turnLeftSlightly(self, duration):
+        if self.debug_mode:
+            print("Turning left slightly")
+            return
+
+        print("Turning left slightly")
+        styrServer.send(bytearray([6, 0x01, 0x02, 0x5C, 0x00, 0x02, 0x5C]))
+        time.sleep(duration)
+        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        # sväng 90 grader vänster
+        return
+    def turnRightSlightly(self, duration):
+        if self.debug_mode:
+            print("Turning right slightly")
+            return
+        print("Turning right slightly")
+        styrServer.send(bytearray([6, 0x00, 0x02, 0x5C, 0x01, 0x02, 0x5C]))
+        time.sleep(duration)
+        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        # sväng 90 grader höger
+
+        return
+    def turn180(self):
+        if self.debug_mode:
+            print("Turning 180")
+            return
+        styrServer.send(bytearray([6, 0x00, 0x05, 0x14, 0x01, 0x05, 0x14]))
+        time.sleep(2.3)
+        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        self.lunge()
+        #self.lunge()
+        styrServer.send(bytearray([6, 0x00, 0x05, 0x14, 0x01, 0x05, 0x14]))
+        time.sleep(0.1)
+        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        #self.lunge()
+
+        #styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        # sväng 180 grader
+        return
+
+    def lunge(self, steer="FORWARD"):
+
+        if self.debug_mode:
+            print("lunging")
+            return
+        match(steer):
+                case "RIGHT":
+                        styrServer.send(bytearray([6, 0x01, 0x00, 0x00, 0x01, 0x03, 0x20]))
+                        time.sleep(0.6)
+                        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+                        styrServer.send(bytearray([6, 0x01, 0x01, 0xFF, 0x01, 0x01, 0xFF]))
+                        time.sleep(0.5)
+                        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+                case "LEFT":
+                        styrServer.send(bytearray([6, 0x01, 0x03, 0x20, 0x01, 0x00, 0x00])) #0x01 0x90
+                        time.sleep(0.6)
+                        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+                        styrServer.send(bytearray([6, 0x01, 0x01, 0xFF, 0x01, 0x01, 0xFF]))
+                        time.sleep(0.5)
+                        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+                case "FORWARD":
+                        styrServer.send(bytearray([6, 0x01, 0x01, 0xFF, 0x01, 0x01, 0xFF]))
+                        time.sleep(1)
+                        styrServer.send(bytearray([6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+
+
+        # kör en kort bit rakt framåt.
+        # tänkt att ta oss ur korsningar
+        return
+
+    def dropoff(self):
+        self.turn180()
+        #self.turn180()
+        #self.turn180()
+        #self.turn180()
+        #self.turn180()
+        #self.turn180()
+        #Genomför dropooff kommando
+        #TODO
+        return
+
+    # end of todo
+
+    def direction(self, a, b):
+        ax, ay = BFS.POSITIONS[a]
+        bx, by = BFS.POSITIONS[b]
+
+        dx = ax - bx
+        dy = ay - by
+
+        if dx > 0:
+            dx = 1
+        elif dx < 0:
+            dx = -1
+
+        if dy > 0:
+            dy = 1
+        elif dy < 0:
+            dy = -1
+
+        return (dx, dy)
+
+    def get_turn(self, prev_node, curr_node, nxt_node):
+
+        incoming = self.direction(prev_node, curr_node)
+        outgoing = self.direction(curr_node, nxt_node)
+
+        # rakt fram
+        if incoming == outgoing:
+            return "STRAIGHT"
+
+        # tillbaka
+        if incoming == (-outgoing[0], -outgoing[1]):
+            return "BACK"
+
+        # kryssprodukt
+        cross = (
+                incoming[0] * outgoing[1]
+                - incoming[1] * outgoing[0]
+        )
+
+        if cross > 0:
+            return "RIGHT"
+        return "LEFT"
+
+    # ta in en BFS-väg och översätt den till kommandon
+    # path = [0, 6, 5, 8, 11]
+    # commands["STRAIGHT", "LEFT", "STRAIGHT",]
+    def generate_commands(self, path):
+
+        commands = []
+        # path[0]=self.robot.previous_node
+        # path.insert(1,self.robot.current_node)
+        print(path)
+        for i in range(1, len(path) - 1):
+            prev_node = path[i - 1]
+            current_node = path[i]
+            next_node = path[i + 1]
+
+            # noder med endast 2 anslutningar
+            # if len(self.graph._adjacent[current_node]) <= 2:
+            #    continue
+
+            turn = self.get_turn(
+                prev_node,
+                current_node,
+                next_node
+            )
+
+            commands.append(turn)
+
+        return commands
+
+    def pd_regulation(self, self_forward = 511, Kp = 200, Kd = 400, dt=1):
+        speed_forward = 430
+        SP = 5.5    # setpoint, "mittpunkten"
+        #Kp = 200    # måste hitta en konstant som regulerar bra
+        #Kd = 400    # måste hitta en konstant som regulerar bra
+        #dt = 1      # hur ofta skickas linjedatan i s? ska vi ta hänsyn till tiden?
+
+        v1, v2 = self.robot.get_line_sensor()
+        PV = (v1+v2)/2  #Process value, "uppmätta värdet", fram + bak
+        e = SP - PV       #avvikelse (e = "error")
+        #P-reglering
+        # out = (Kp * e)
+        # PD-reglering
+        out = (Kp * e) + (Kd * (v2 - v1))
+
+        # out < 0 = left turn       mindre på vänster, mer höger
+        # out > 0 = right turn
+        left_speed = speed_forward + round(out)
+        self.l_speed = left_speed
+        if (left_speed > 2000):
+            left_speed = 2000
+        elif (left_speed < 0):
+            left_speed = 0
+        right_speed = speed_forward - round(out)
+        self.r_speed = right_speed
+        if (right_speed > 2000):
+            right_speed = 2000
+        elif (right_speed < 0):
+            right_speed = 0
+        return [left_speed, right_speed]
+
